@@ -75,6 +75,12 @@ main { padding: 18px 22px 8px; max-width: 1240px; margin: 0 auto; }
 .kpi .k-note { color: var(--ink-dim); font-size: 12px; margin-top: 1px; }
 .kpi strong { color: var(--accent); font-weight: 600; }
 
+/* Accounting bar */
+.acct {
+  background: var(--panel); border: 1px solid var(--line-soft); border-radius: 10px;
+  padding: 9px 13px; margin-bottom: 12px; color: var(--ink-dim); font-size: 13.5px;
+}
+
 /* Filter bar */
 .filters {
   display: flex; flex-wrap: wrap; gap: 8px; align-items: center;

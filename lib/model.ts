@@ -20,10 +20,16 @@
 // whole validation table, kept terms and dropped ones alike, so a reader can see what the model
 // is worth before trusting a single row of the board.
 //
-// Beside value, each row carries the launch record of its peers: the share of protocols in its
-// category whose record already carries a token, shrunk the same way. That share never moves a
-// rank (the gate ranks by implied value alone); it prices the farm verdict, together with the
-// plan's own costed steps: expected record-weighted value per dollar the plan spends.
+// Beside value, each row carries two launch figures. The first is the launch record of its
+// peers: the share of protocols in its category whose record already carries a token, shrunk
+// the same way. The second is a fitted launch record: a small logistic model over the
+// protocols that either already carry a token or are still rankable as launches, which starts
+// from the category's own shrunk share and adjusts it by the protocol's age and seven-day
+// growth. The adjustment is kept only when it beats the category share alone out of sample,
+// on the same slug-order folds as the value validation; the method view prints that test
+// either way. Neither figure ever moves a rank (the gate ranks by implied value alone); the
+// fitted one prices the farm verdict, together with the plan's own costed steps: expected
+// record-weighted value per dollar the plan spends, and per hour the plan takes.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -59,7 +65,7 @@ export class SnapshotError extends Error {
 const DAY_MS = 86_400_000;
 
 /** The model's version label, printed by the dashboard's method view. */
-export const MODEL_VERSION = 'launch-radar-2';
+export const MODEL_VERSION = 'launch-radar-3';
 
 /** Peers a category needs before its own median outweighs the global one (the shrink weight). */
 const SHRINK_K = 4;
@@ -152,6 +158,7 @@ interface Peer {
   logRatio: number;
   growth: number;
   logAge: number;
+  listedAt: string | null;
 }
 
 /** A protocol's growth figure for the model: its 7-day change, clamped, 0 when unreported. */
@@ -274,22 +281,56 @@ export interface Validation {
   medianError: number;
   p80Error: number;
   errors: number[];
+  records: { slug: string; category: string; error: number }[];
 }
 
 /** Five-fold cross-validation of one term choice over the peers, folds by slug order. */
 function crossValidate(peers: Peer[], useSize: boolean, useGrowth: boolean, useAge: boolean): Validation {
   const sorted = [...peers].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
   const errors: number[] = [];
+  const records: { slug: string; category: string; error: number }[] = [];
   for (let fold = 0; fold < FOLDS; fold++) {
     const train = sorted.filter((_, i) => i % FOLDS !== fold);
     const test = sorted.filter((_, i) => i % FOLDS === fold);
     const fit = fitOn(train, useSize, useGrowth, useAge);
     for (const p of test) {
       const predicted = predictLog(fit, p.category, p.logTvl, p.growth, p.logAge);
-      errors.push(Math.abs(predicted - (p.logTvl + p.logRatio)));
+      const error = Math.abs(predicted - (p.logTvl + p.logRatio));
+      errors.push(error);
+      records.push({ slug: p.slug, category: p.category, error });
     }
   }
-  return { useSize, useGrowth, useAge, medianError: median(errors), p80Error: percentile(errors, 0.8), errors };
+  return { useSize, useGrowth, useAge, medianError: median(errors), p80Error: percentile(errors, 0.8), errors, records };
+}
+
+/**
+ * The second, independent validation: a walk-forward over time. The dated peers are sorted by
+ * listing day, oldest first, and dealt into five chronological blocks; every block after the
+ * first is predicted from a fit on all the blocks before it (an expanding window), with the
+ * shipped term set — the terms are not re-chosen per block, so this tests the model the board
+ * actually ships, in the direction time runs. Peers with no listing day cannot be ordered and
+ * are left out; the report states how many.
+ */
+function walkForward(peers: Peer[], useSize: boolean, useGrowth: boolean, useAge: boolean): { medianError: number; p80Error: number; dated: number; undated: number } {
+  const dated = peers.filter((p) => p.listedAt !== null);
+  const sorted = [...dated].sort((a, b) => (a.listedAt! < b.listedAt! ? -1 : a.listedAt! > b.listedAt! ? 1 : a.slug < b.slug ? -1 : 1));
+  const errors: number[] = [];
+  const block = Math.floor(sorted.length / FOLDS);
+  for (let k = 1; k < FOLDS; k++) {
+    const train = sorted.slice(0, block * k);
+    const test = sorted.slice(block * k, k === FOLDS - 1 ? sorted.length : block * (k + 1));
+    if (train.length === 0 || test.length === 0) continue;
+    const fit = fitOn(train, useSize, useGrowth, useAge);
+    for (const p of test) {
+      errors.push(Math.abs(predictLog(fit, p.category, p.logTvl, p.growth, p.logAge) - (p.logTvl + p.logRatio)));
+    }
+  }
+  return {
+    medianError: errors.length > 0 ? median(errors) : 0,
+    p80Error: errors.length > 0 ? percentile(errors, 0.8) : 0,
+    dated: dated.length,
+    undated: peers.length - dated.length,
+  };
 }
 
 /** The fitted model and everything the dashboard states about it. */
@@ -300,6 +341,9 @@ export interface ModelReport {
   validations: { terms: string; medianMultiple: number; p80Multiple: number }[];
   medianMultiple: number;
   bandMultiple: number;
+  walkForward: { medianMultiple: number; p80Multiple: number; datedPeers: number; undatedPeers: number };
+  categoryBands: { category: string; peers: number; bandMultiple: number }[];
+  odds: OddsReport;
   sizeSlope: number;
   growthSlope: number;
   ageSlope: number;
@@ -325,6 +369,7 @@ function peersOf(snapshot: Snapshot): Peer[] {
       logRatio: Math.log10(p.mcap_usd / p.tvl_usd),
       growth: growthOf(p),
       logAge: logAgeOf(age, medianAge),
+      listedAt: p.listed_at,
     });
   }
   return peers;
@@ -351,6 +396,23 @@ export function fitModel(snapshot: Snapshot): { fit: Fit; report: ModelReport } 
     }
   }
   const fit = fitOn(peers, best.useSize, best.useGrowth, best.useAge);
+  const wf = walkForward(peers, best.useSize, best.useGrowth, best.useAge);
+  // Per-category bands: each category's own held-out 80th percentile, shrunk in log space
+  // toward the global one with the same weight as the multiples. A category with fewer than
+  // three held-out peers has no record of its own to shrink, so it takes the global band.
+  const bandGroups = new Map<string, number[]>();
+  for (const r of best.records) {
+    const list = bandGroups.get(r.category) ?? [];
+    list.push(r.error);
+    bandGroups.set(r.category, list);
+  }
+  const categoryBands = [...bandGroups.entries()]
+    .map(([category, errs]) => {
+      const n = errs.length;
+      const bandLog = n >= 3 ? (n * percentile(errs, 0.8) + SHRINK_K * best.p80Error) / (n + SHRINK_K) : best.p80Error;
+      return { category, peers: n, bandMultiple: round4(Math.pow(10, bandLog)) };
+    })
+    .sort((a, b) => (a.category < b.category ? -1 : 1));
   const termsName = (v: Validation): string => {
     const parts = ['category'];
     if (v.useSize) parts.push('size');
@@ -369,6 +431,14 @@ export function fitModel(snapshot: Snapshot): { fit: Fit; report: ModelReport } 
     })),
     medianMultiple: round4(Math.pow(10, best.medianError)),
     bandMultiple: round4(Math.pow(10, best.p80Error)),
+    walkForward: {
+      medianMultiple: round4(Math.pow(10, wf.medianError)),
+      p80Multiple: round4(Math.pow(10, wf.p80Error)),
+      datedPeers: wf.dated,
+      undatedPeers: wf.undated,
+    },
+    categoryBands,
+    odds: fitLaunchOdds(snapshot).report,
     sizeSlope: round4(fit.sizeSlope),
     growthSlope: round4(fit.growthSlope),
     ageSlope: round4(fit.ageSlope),
@@ -401,6 +471,221 @@ export function categoryOdds(snapshot: Snapshot): Map<string, { odds: number; to
   return out;
 }
 
+/* ---------- the launch-odds layer ---------- */
+
+/** One launch-odds training row: a protocol that has a token, or is still a rankable launch. */
+interface OddsItem {
+  slug: string;
+  category: string;
+  y: 0 | 1;
+  ageDays: number;
+  growth: number;
+}
+
+/** What the dashboard states about the launch-odds layer: its test, its coefficients, its calibration. */
+export interface OddsReport {
+  trainingSize: number;
+  tokenised: number;
+  ageSlope: number;
+  growthSlope: number;
+  shipped: boolean;
+  brierModel: number;
+  brierBase: number;
+  aucModel: number;
+  aucBase: number;
+  meanPredicted: number;
+  observedRate: number;
+}
+
+/**
+ * The launch-odds training set: every tokenised protocol (y = 1) plus every pre-token protocol
+ * the board may rank (y = 0). The set-aside pre-token protocols are excluded on purpose: a
+ * wrapped, staked, bridged or versioned product of a traded asset is not a launch that failed
+ * to happen, it is not a launch at all, and counting it as one would corrupt the odds. Ages
+ * the snapshot does not report are filled with the training set's own median age.
+ */
+function oddsItems(snapshot: Snapshot): { items: OddsItem[]; medianAge: number } {
+  const usable = snapshot.protocols.filter((p) => !isPreToken(p) || isRankable(p));
+  const ages = usable.map((p) => ageDays(snapshot.as_of, p.listed_at)).filter((a): a is number => a !== null);
+  const medianAge = ages.length > 0 ? median(ages) : 365;
+  const items = usable.map((p) => ({
+    slug: p.slug,
+    category: p.category ?? 'Uncategorised',
+    y: (isPreToken(p) ? 0 : 1) as 0 | 1,
+    ageDays: ageDays(snapshot.as_of, p.listed_at) ?? medianAge,
+    growth: growthOf(p),
+  }));
+  return { items, medianAge };
+}
+
+/** Shrunk tokenised share per category over a training list, with the list's own global rate. */
+function oddsBase(items: OddsItem[]): { byCategory: Map<string, number>; global: number } {
+  const counts = new Map<string, { tokenised: number; total: number }>();
+  let tokenised = 0;
+  for (const it of items) {
+    const entry = counts.get(it.category) ?? { tokenised: 0, total: 0 };
+    entry.total += 1;
+    entry.tokenised += it.y;
+    tokenised += it.y;
+    counts.set(it.category, entry);
+  }
+  const global = tokenised / Math.max(1, items.length);
+  const byCategory = new Map<string, number>();
+  for (const [category, entry] of counts) {
+    byCategory.set(category, (entry.tokenised + SHRINK_K * global) / (entry.total + SHRINK_K));
+  }
+  return { byCategory, global };
+}
+
+const sigmoid = (x: number): number => 1 / (1 + Math.exp(-x));
+
+/** The log-odds of a probability, clamped a hair inside (0, 1) so the fit never sees infinity. */
+function logit(p: number): number {
+  const q = Math.min(1 - 1e-9, Math.max(1e-9, p));
+  return Math.log(q / (1 - q));
+}
+
+/** Mean and population standard deviation of a list. */
+function meanSd(values: number[]): { mean: number; sd: number } {
+  const mean = values.reduce((a, b) => a + b, 0) / Math.max(1, values.length);
+  const variance = values.reduce((a, b) => a + (b - mean) * (b - mean), 0) / Math.max(1, values.length);
+  return { mean, sd: Math.sqrt(variance) };
+}
+
+/** A fitted launch-odds model on one training list: category base rates plus two logit slopes. */
+interface OddsFit {
+  base: Map<string, number>;
+  globalBase: number;
+  bAge: number;
+  bGrowth: number;
+  meanLogAge: number;
+  sdLogAge: number;
+  meanGrowth: number;
+  sdGrowth: number;
+}
+
+/**
+ * Fit logit(p) = logit(category base) + bAge * z(log age) + bGrowth * z(growth) by Newton
+ * iterations from zero: a fixed hundred steps and no randomness, so every run lands on the
+ * same coefficients. A feature that does not vary in the training list is standardised to
+ * zero throughout and so earns no slope.
+ */
+function fitOddsOn(items: OddsItem[]): OddsFit {
+  const { byCategory, global } = oddsBase(items);
+  const ageStats = meanSd(items.map((it) => Math.log10(1 + it.ageDays)));
+  const growthStats = meanSd(items.map((it) => it.growth));
+  const zAge = (it: OddsItem): number => (ageStats.sd > 1e-9 ? (Math.log10(1 + it.ageDays) - ageStats.mean) / ageStats.sd : 0);
+  const zGrowth = (it: OddsItem): number => (growthStats.sd > 1e-9 ? (it.growth - growthStats.mean) / growthStats.sd : 0);
+  let bAge = 0;
+  let bGrowth = 0;
+  for (let step = 0; step < 100; step++) {
+    let gAge = 0;
+    let gGrowth = 0;
+    let hAA = 1e-8;
+    let hAG = 0;
+    let hGG = 1e-8;
+    for (const it of items) {
+      const base = byCategory.get(it.category) ?? global;
+      const p = sigmoid(logit(base) + bAge * zAge(it) + bGrowth * zGrowth(it));
+      const r = it.y - p;
+      const w = Math.max(1e-9, p * (1 - p));
+      gAge += r * zAge(it);
+      gGrowth += r * zGrowth(it);
+      hAA += w * zAge(it) * zAge(it);
+      hAG += w * zAge(it) * zGrowth(it);
+      hGG += w * zGrowth(it) * zGrowth(it);
+    }
+    const det = hAA * hGG - hAG * hAG;
+    if (Math.abs(det) < 1e-12) break;
+    bAge += (hGG * gAge - hAG * gGrowth) / det;
+    bGrowth += (hAA * gGrowth - hAG * gAge) / det;
+  }
+  return { base: byCategory, globalBase: global, bAge, bGrowth, meanLogAge: ageStats.mean, sdLogAge: ageStats.sd, meanGrowth: growthStats.mean, sdGrowth: growthStats.sd };
+}
+
+/** One protocol's launch odds under a fit: the probability, its category base, and the two pulls. */
+function predictOdds(fit: OddsFit, category: string, ageDays: number, growth: number, adjusted: boolean): { odds: number; base: number; agePull: number; growthPull: number } {
+  const base = fit.base.get(category) ?? fit.globalBase;
+  if (!adjusted) return { odds: base, base, agePull: 1, growthPull: 1 };
+  const zAge = fit.sdLogAge > 1e-9 ? (Math.log10(1 + ageDays) - fit.meanLogAge) / fit.sdLogAge : 0;
+  const zGrowth = fit.sdGrowth > 1e-9 ? (growth - fit.meanGrowth) / fit.sdGrowth : 0;
+  const agePull = Math.exp(fit.bAge * zAge);
+  const growthPull = Math.exp(fit.bGrowth * zGrowth);
+  return { odds: sigmoid(logit(base) + fit.bAge * zAge + fit.bGrowth * zGrowth), base, agePull, growthPull };
+}
+
+/** The AUC of a scored binary list: the rank test, ties sharing their average rank. */
+function aucOf(scored: { y: number; p: number }[]): number {
+  const sorted = [...scored].sort((a, b) => a.p - b.p);
+  let rankPos = 0;
+  let nPos = 0;
+  let nNeg = 0;
+  let i = 0;
+  while (i < sorted.length) {
+    let j = i;
+    while (j + 1 < sorted.length && sorted[j + 1]!.p === sorted[i]!.p) j++;
+    const avg = (i + j) / 2 + 1;
+    for (let k = i; k <= j; k++) {
+      if (sorted[k]!.y === 1) {
+        rankPos += avg;
+        nPos++;
+      } else {
+        nNeg++;
+      }
+    }
+    i = j + 1;
+  }
+  if (nPos === 0 || nNeg === 0) return 0.5;
+  return (rankPos - (nPos * (nPos + 1)) / 2) / (nPos * nNeg);
+}
+
+/**
+ * The launch-odds layer over the whole snapshot. The age/growth adjustment is tested on the
+ * same five slug-order folds as the value model — each fold's base rates, standardisation and
+ * slopes fitted on the other four folds only — and is shipped only when its held-out Brier
+ * score beats the category base rate alone; otherwise every row's launch odds are its
+ * category base rate and the method view says so.
+ */
+export function fitLaunchOdds(snapshot: Snapshot): { report: OddsReport; predict: (category: string, ageDays: number | null, growth: number) => { odds: number; base: number; agePull: number; growthPull: number } } {
+  const { items, medianAge } = oddsItems(snapshot);
+  const sorted = [...items].sort((a, b) => (a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0));
+  const modelScores: { y: number; p: number }[] = [];
+  const baseScores: { y: number; p: number }[] = [];
+  for (let fold = 0; fold < FOLDS; fold++) {
+    const train = sorted.filter((_, i) => i % FOLDS !== fold);
+    const test = sorted.filter((_, i) => i % FOLDS === fold);
+    const foldFit = fitOddsOn(train);
+    for (const it of test) {
+      modelScores.push({ y: it.y, p: predictOdds(foldFit, it.category, it.ageDays, it.growth, true).odds });
+      baseScores.push({ y: it.y, p: predictOdds(foldFit, it.category, it.ageDays, it.growth, false).odds });
+    }
+  }
+  const brier = (scores: { y: number; p: number }[]): number => scores.reduce((a, s) => a + (s.p - s.y) * (s.p - s.y), 0) / Math.max(1, scores.length);
+  const brierModel = brier(modelScores);
+  const brierBase = brier(baseScores);
+  const shipped = brierModel < brierBase - 1e-12;
+  const fit = fitOddsOn(items);
+  const predicted = items.map((it) => predictOdds(fit, it.category, it.ageDays, it.growth, shipped).odds);
+  const tokenised = items.filter((it) => it.y === 1).length;
+  const report: OddsReport = {
+    trainingSize: items.length,
+    tokenised,
+    ageSlope: round4(fit.bAge),
+    growthSlope: round4(fit.bGrowth),
+    shipped,
+    brierModel: round4(brierModel),
+    brierBase: round4(brierBase),
+    aucModel: round4(aucOf(modelScores)),
+    aucBase: round4(aucOf(baseScores)),
+    meanPredicted: round4(predicted.reduce((a, b) => a + b, 0) / Math.max(1, predicted.length)),
+    observedRate: round4(tokenised / Math.max(1, items.length)),
+  };
+  return {
+    report,
+    predict: (category, ageDays, growth) => predictOdds(fit, category, ageDays ?? medianAge, growth, shipped),
+  };
+}
+
 /** A farm step: the action, what it costs, and how long it takes. */
 export interface FarmStep {
   text: string;
@@ -429,14 +714,18 @@ export interface BoardRow {
     size_slope: number;
     growth_slope: number;
     age_slope: number;
+    band_multiple: number;
   };
   peer_odds: number;
+  launch_odds: number;
   farm_steps: string[];
   farm: {
     capital_usd: number;
     spend_usd: number;
     hours: number;
     verdict: string;
+    ev_per_hour_usd: number;
+    min_capital_usd: number;
   };
 }
 
@@ -583,11 +872,18 @@ export interface RadarRow {
   implied_low_usd: number;
   implied_high_usd: number;
   category_multiple: number;
+  band_multiple: number;
   peer_odds: number;
+  launch_odds: number;
+  odds_base: number;
+  odds_age_pull: number;
+  odds_growth_pull: number;
   verdict: string;
   capital_usd: number;
   spend_usd: number;
   hours: number;
+  ev_per_hour_usd: number;
+  min_capital_usd: number;
   farm_steps: string[];
 }
 
@@ -633,8 +929,10 @@ export interface RadarData {
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
   const { fit, report } = fitModel(snapshot);
   const odds = categoryOdds(snapshot);
+  const launch = fitLaunchOdds(snapshot);
   const watchlist = new Set(snapshot.watchlist);
-  const band = report.bandMultiple;
+  const bandByCategory = new Map(report.categoryBands.map((b) => [b.category, b.bandMultiple]));
+  const bandFor = (category: string): number => bandByCategory.get(category) ?? report.bandMultiple;
 
   const scored = snapshot.protocols
     .filter(isRankable)
@@ -646,72 +944,92 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
       const implied = Math.max(1, Math.round(Math.pow(10, logImp)));
       const plan = farmPlan(p, age);
       const peerOdds = odds.get(category)?.odds ?? 0;
-      return { p, age, category, implied, plan, peerOdds };
+      const fitted = launch.predict(category, age, growthOf(p));
+      const launchOdds = round4(fitted.odds);
+      const evPerHour = Math.round(((implied * launchOdds) / Math.max(0.1, plan.hours)) * 100) / 100;
+      return { p, age, category, implied, plan, peerOdds, launchOdds, oddsBase: round4(fitted.base), agePull: round4(fitted.agePull), growthPull: round4(fitted.growthPull), evPerHour };
     });
 
-  // The farm verdict prices a row: record-weighted implied value per dollar the plan spends.
-  const efficiencies = scored.map((s) => (s.implied * s.peerOdds) / Math.max(1, s.plan.spend)).sort((a, b) => a - b);
+  // The farm verdict prices a row: launch-record-weighted implied value per dollar the plan spends.
+  const efficiencies = scored.map((s) => (s.implied * s.launchOdds) / Math.max(1, s.plan.spend)).sort((a, b) => a - b);
   const p50 = percentile(efficiencies, 0.5);
   const p85 = percentile(efficiencies, 0.85);
   const verdictOf = (s: (typeof scored)[number]): string => {
-    const eff = (s.implied * s.peerOdds) / Math.max(1, s.plan.spend);
+    const eff = (s.implied * s.launchOdds) / Math.max(1, s.plan.spend);
     return eff >= p85 ? 'Farm first' : eff >= p50 ? 'Farm' : 'Watch';
   };
 
   scored.sort((a, b) => b.implied - a.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
 
-  const board: BoardRow[] = scored.map((s, i) => ({
-    rank: i + 1,
-    slug: s.p.slug,
-    name: s.p.name,
-    category: s.p.category,
-    chains: s.p.chains,
-    tvl_usd: s.p.tvl_usd,
-    change_7d: s.p.change_7d,
-    listed_at: s.p.listed_at,
-    token_status: 'pre-token',
-    age_days: s.age,
-    implied_value_usd: s.implied,
-    implied_low_usd: Math.max(1, Math.round(s.implied / band)),
-    implied_high_usd: Math.round(s.implied * band),
-    model: {
-      category_multiple: round4(Math.pow(10, fit.categoryLogRatio.get(s.category) ?? fit.globalLogRatio)),
-      category_peers: fit.categoryPeers.get(s.category) ?? 0,
-      size_slope: fit.sizeSlope,
-      growth_slope: fit.growthSlope,
-      age_slope: fit.ageSlope,
-    },
-    peer_odds: s.peerOdds,
-    farm_steps: s.plan.steps.map(stepText),
-    farm: {
-      capital_usd: s.plan.capital,
-      spend_usd: s.plan.spend,
-      hours: s.plan.hours,
-      verdict: verdictOf(s),
-    },
-  }));
+  const board: BoardRow[] = scored.map((s, i) => {
+    const band = bandFor(s.category);
+    return {
+      rank: i + 1,
+      slug: s.p.slug,
+      name: s.p.name,
+      category: s.p.category,
+      chains: s.p.chains,
+      tvl_usd: s.p.tvl_usd,
+      change_7d: s.p.change_7d,
+      listed_at: s.p.listed_at,
+      token_status: 'pre-token',
+      age_days: s.age,
+      implied_value_usd: s.implied,
+      implied_low_usd: Math.max(1, Math.round(s.implied / band)),
+      implied_high_usd: Math.round(s.implied * band),
+      model: {
+        category_multiple: round4(Math.pow(10, fit.categoryLogRatio.get(s.category) ?? fit.globalLogRatio)),
+        category_peers: fit.categoryPeers.get(s.category) ?? 0,
+        size_slope: fit.sizeSlope,
+        growth_slope: fit.growthSlope,
+        age_slope: fit.ageSlope,
+        band_multiple: band,
+      },
+      peer_odds: s.peerOdds,
+      launch_odds: s.launchOdds,
+      farm_steps: s.plan.steps.map(stepText),
+      farm: {
+        capital_usd: s.plan.capital,
+        spend_usd: s.plan.spend,
+        hours: s.plan.hours,
+        verdict: verdictOf(s),
+        ev_per_hour_usd: s.evPerHour,
+        min_capital_usd: s.plan.capital,
+      },
+    };
+  });
 
-  const rows: RadarRow[] = board.map((r) => ({
-    rank: r.rank,
-    slug: r.slug,
-    name: r.name,
-    category: r.category,
-    chains: r.chains,
-    tvl_usd: r.tvl_usd,
-    change_7d: r.change_7d,
-    age_days: r.age_days,
-    watchlist: watchlist.has(r.slug),
-    implied_value_usd: r.implied_value_usd,
-    implied_low_usd: r.implied_low_usd,
-    implied_high_usd: r.implied_high_usd,
-    category_multiple: r.model.category_multiple,
-    peer_odds: r.peer_odds,
-    verdict: r.farm.verdict,
-    capital_usd: r.farm.capital_usd,
-    spend_usd: r.farm.spend_usd,
-    hours: r.farm.hours,
-    farm_steps: r.farm_steps,
-  }));
+  const rows: RadarRow[] = board.map((r) => {
+    const s = scored.find((x) => x.p.slug === r.slug)!;
+    return {
+      rank: r.rank,
+      slug: r.slug,
+      name: r.name,
+      category: r.category,
+      chains: r.chains,
+      tvl_usd: r.tvl_usd,
+      change_7d: r.change_7d,
+      age_days: r.age_days,
+      watchlist: watchlist.has(r.slug),
+      implied_value_usd: r.implied_value_usd,
+      implied_low_usd: r.implied_low_usd,
+      implied_high_usd: r.implied_high_usd,
+      category_multiple: r.model.category_multiple,
+      band_multiple: r.model.band_multiple,
+      peer_odds: r.peer_odds,
+      launch_odds: r.launch_odds,
+      odds_base: s.oddsBase,
+      odds_age_pull: s.agePull,
+      odds_growth_pull: s.growthPull,
+      verdict: r.farm.verdict,
+      capital_usd: r.farm.capital_usd,
+      spend_usd: r.farm.spend_usd,
+      hours: r.farm.hours,
+      ev_per_hour_usd: r.farm.ev_per_hour_usd,
+      min_capital_usd: r.farm.min_capital_usd,
+      farm_steps: r.farm_steps,
+    };
+  });
 
   const live: LiveRow[] = snapshot.protocols
     .filter((p) => !isPreToken(p))

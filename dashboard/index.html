@@ -3,30 +3,34 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Launch Radar: pre-token protocols ranked by a fitted value model</title>
+<title>Token Launch Radar — pre-token protocols, valued from their own record</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<header class="topbar">
-  <div class="brand">
-    <span class="brand-mark" aria-hidden="true"></span>
+<header class="masthead">
+  <div class="masthead-inner">
     <div>
-      <h1>Launch Radar</h1>
-      <p class="brand-sub">Pre-token protocols ranked by implied value, from a model fitted on the ones that already launched</p>
+      <h1>Token Launch Radar</h1>
+      <p class="tagline">Every pre-token protocol priced from the track record of
+      those that already launched — each with a costed plan for farming it.</p>
+      <p class="snapshot-line" id="snapshot-line"></p>
     </div>
+    <nav class="tabs" id="tabs" aria-label="Views">
+      <button data-view="board" class="tab">Board</button>
+      <button data-view="ledger" class="tab">Ledger — all 758</button>
+      <button data-view="live" class="tab">Live tokens</button>
+      <button data-view="method" class="tab">Method &amp; validation</button>
+    </nav>
   </div>
-  <nav class="tabs" aria-label="Views">
-    <a href="#/" data-nav="board">Board</a>
-    <a href="#/live" data-nav="live">Live tokens</a>
-    <a href="#/set-aside" data-nav="aside">Set aside</a>
-    <a href="#/method" data-nav="method">Method &amp; accounting</a>
-  </nav>
 </header>
-<main id="app" tabindex="-1" aria-busy="true"></main>
-<footer class="foot">
-  <p>Implied value is this radar's own claim: what a token would be worth if the protocol's record stayed as it is. It is not a prediction that a token will be issued. Data: the sealed DefiLlama snapshot named in the method view; the page runs with no network.</p>
+<main id="app" class="page"></main>
+<footer class="colophon">
+  <p>Implied value is this radar's own estimate from the sealed snapshot, never a
+  promise and never make.fun's claim. A protocol listed here records no token on
+  DefiLlama's record; that is not proof it has none. Every number on this page is
+  recomputed in your browser from the generated data file beside it.</p>
 </footer>
-<script src="../data.js"></script>
+<script src="zz-data.js"></script>
 <script src="app.js"></script>
 </body>
 </html>
